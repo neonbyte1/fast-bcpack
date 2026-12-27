@@ -33,6 +33,31 @@ fn a_refused_stream_leaves_dst_untouched() {
     }
 }
 
+/// A thread's working buffer is not cleared between chunks.
+#[test]
+fn what_the_last_chunk_left_does_not_change_the_output() {
+    let t = encode::tables(1);
+    let decode = |mode: Mode, stream: &[u8], blocks: usize| {
+        let mut dst = vec![0; blocks * mode.block_bytes()];
+        let done = fast_bcpack::decode(bc(mode), stream, &mut dst, &t);
+        done.map(|()| dst).map_err(|e| e.to_string())
+    };
+    let (large, _) = encode::synthetic(Mode::Bc7, 11, 4 * BLOCKS, 300, &t);
+    for mode in Mode::ALL {
+        for blocks in [1, 2, 17, BLOCKS] {
+            let (stream, _) = encode::synthetic(mode, 13, blocks, 300, &t);
+            for input in [&stream[..], &stream[..stream.len() - 1]] {
+                decode(Mode::Bc7, &large, 4 * BLOCKS).unwrap();
+                let used = decode(mode, input, blocks);
+                let fresh =
+                    std::thread::scope(|s| s.spawn(|| decode(mode, input, blocks)).join().unwrap());
+                assert_eq!(used, fresh, "{mode:?}, {blocks} blocks");
+                assert_eq!(used.is_ok(), input.len() == stream.len());
+            }
+        }
+    }
+}
+
 #[test]
 fn unknown_bc7_controls_leave_dst_untouched() {
     let (ours, theirs) = (encode::tables(1), encode::tables(2));

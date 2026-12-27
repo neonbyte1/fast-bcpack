@@ -1250,7 +1250,8 @@ pub fn decode_lanes_simd(
 /// record per block: lane `l`'s symbols at `per * l` (and `per * l + 1`) of
 /// `records[k * per * lanes..]`. Returns the bytes consumed and the clocks, or
 /// `None` where the chunk needs the general path: an error, a symbol that does
-/// not fit a byte, or one decoded from slot 0.
+/// not fit a byte, or one decoded from slot 0. What a longer chunk left in
+/// `records` stays past the records.
 pub(crate) fn decode_records(
     data: &[u8],
     alphabet_bits: &[u8],
@@ -1271,9 +1272,11 @@ pub(crate) fn decode_records(
         return None;
     }
     let len = blocks.checked_mul(n * per)?.checked_add(RECORD_SLACK)?;
-    records.clear();
-    records.try_reserve_exact(len).ok()?;
-    records.resize(len, 0);
+    if records.len() < len {
+        records.clear();
+        records.try_reserve_exact(len).ok()?;
+        records.resize(len, 0);
+    }
     #[cfg(target_arch = "x86_64")]
     let decoded = if avx2::available() {
         // SAFETY: the CPU has the features `avx2::decode_records` is built for.
