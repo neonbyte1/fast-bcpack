@@ -172,6 +172,49 @@ fn clocked_decoders_agree_across_fragment_boundaries() {
     }
 }
 
+/// The vector decoders count a fragment's bytes in a u16 and step a lane with
+/// more of them left on its own.
+#[test]
+fn clocked_decoders_agree_on_a_fragment_longer_than_a_u16() {
+    let mut rng = encode::Rng(0xf4a6);
+    let symbols: Vec<_> = (0..200_000)
+        .map(|_| encode::sample_symbol(&mut rng, 8, 0))
+        .collect();
+    let encoded = |n: usize| {
+        let symbols = symbols[..n].to_vec();
+        encode::encode_fragment(
+            8,
+            &Fragment {
+                symbols,
+                q: 0,
+                z: 0,
+            },
+        )
+    };
+    // The most symbols whose bytes still fit one fragment.
+    let (mut target, mut too_many) = (1, symbols.len());
+    while too_many - target > 1 {
+        let n = (target + too_many) / 2;
+        if encoded(n).is_ok() {
+            target = n;
+        } else {
+            too_many = n;
+        }
+    }
+    let long = encoded(target).unwrap();
+    assert!(long.len() - 3 > usize::from(u16::MAX));
+    let bits = [8; 16];
+    let lanes: Vec<_> = (0..16)
+        .map(|lane| match lane {
+            0 | 11 => long.clone(),
+            _ => split_fragments(&mut rng, 8, target),
+        })
+        .collect();
+    let data = encode::interleave(&bits, target, &lanes).unwrap();
+    compare_decoders(&data, &bits, target).unwrap();
+    compare_decoders(&data[..data.len() - 1], &bits, target).unwrap_err();
+}
+
 #[test]
 fn clocked_decoders_agree_on_invalid_inputs() {
     for (bits, target) in [
