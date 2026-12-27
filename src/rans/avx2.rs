@@ -423,9 +423,15 @@ fn run<const OUT: u8>(
         let avail = (len - pos).min(FEED_WINDOW);
         let (req_low, req_high) = ((requests & 0xff) as usize, (requests >> 8 & 0xff) as usize);
         let below_high = req_low.count_ones() as usize;
-        let low = KEEP[req_low][avail];
-        let high = KEEP[req_high][avail.saturating_sub(below_high)];
-        let fed = u32::from(low) | u32::from(high) << 8;
+        // Most clocks serve every request. Predicting that lets the clock go on
+        // without waiting for the lookups.
+        let fed = if requests.count_ones() as usize <= avail {
+            requests
+        } else {
+            let low = KEEP[req_low][avail];
+            let high = KEEP[req_high][avail.saturating_sub(below_high)];
+            u32::from(low) | u32::from(high) << 8
+        };
         if fed != 0 {
             let bytes = match data.get(pos..pos + 8) {
                 Some(b) => u64::from_le_bytes(b.try_into().unwrap()),
