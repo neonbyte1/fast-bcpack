@@ -228,9 +228,10 @@ pub(super) unsafe fn assemble_complete(
     out: &mut [u8],
     record: impl Fn(usize) -> [u16; 32],
     t: &Tables,
+    ring: &mut super::Ring,
 ) -> Option<usize> {
     let all = layouts();
-    super::rebuild(out, record, t, |c, st, block| {
+    super::rebuild(out, record, t, ring, |c, st, block| {
         pack(layout(all, c), c, st, block)
     })
 }
@@ -285,11 +286,13 @@ mod tests {
                 .collect();
             let (mut fast, mut scalar) = (vec![0; blocks * 16], vec![0; blocks * 16]);
             // SAFETY: checked above.
-            let refs = unsafe { assemble_complete(&mut fast, |i| records[i], t) };
+            let ring = || super::super::first_ring(t);
+            let refs = unsafe { assemble_complete(&mut fast, |i| records[i], t, &mut ring()) };
             let scalar_refs = super::super::rebuild(
                 &mut scalar,
                 |i| records[i],
                 t,
+                &mut ring(),
                 |c, st, b| super::super::pack(c, st, b),
             );
             assert!(refs.is_some());
@@ -297,7 +300,8 @@ mod tests {
             records[blocks - 1][30] = (free & 31) as u16;
             records[blocks - 1][31] = (free >> 5) as u16;
             // SAFETY: checked above.
-            let refs = unsafe { assemble_complete(&mut vec![0; blocks * 16], |i| records[i], t) };
+            let out = &mut vec![0; blocks * 16];
+            let refs = unsafe { assemble_complete(out, |i| records[i], t, &mut ring()) };
             assert_eq!(refs, None);
         }
     }

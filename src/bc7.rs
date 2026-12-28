@@ -738,7 +738,7 @@ pub fn assemble(lanes: &LaneOutput, t: &Tables) -> Rebuilt {
         let lane: [&[u16]; 16] = std::array::from_fn(|l| lanes.lane(l));
         let record = |i: usize| std::array::from_fn(|k| lane[k / 2][2 * i + k % 2]);
         let mut out = vec![0u8; lanes.target / 2 * 16];
-        if let Some(dictionary_refs) = assemble_complete(&mut out, record, t) {
+        if let Some(dictionary_refs) = assemble_complete(&mut out, record, t, &mut first_ring(t)) {
             return Rebuilt {
                 blocks: out,
                 unfitted_blocks: 0,
@@ -754,7 +754,14 @@ pub fn assemble(lanes: &LaneOutput, t: &Tables) -> Rebuilt {
 /// `2l` and `2l + 1`, into `out`: the dictionary references, or `None`, with
 /// `out` untouched, where [`assemble`] would count an unknown or unfitted
 /// block, or the control has its reserved bit set.
-pub(crate) fn assemble_records(records: &[u8], out: &mut [u8], t: &Tables) -> Option<usize> {
+/// On entry `ring` holds the 256 blocks before the first record, and on
+/// return the last 256 blocks written, for the call that continues from here.
+pub(crate) fn assemble_records(
+    records: &[u8],
+    out: &mut [u8],
+    t: &Tables,
+    ring: &mut Ring,
+) -> Option<usize> {
     if !dictionary_complete(t) {
         return None;
     }
@@ -763,7 +770,23 @@ pub(crate) fn assemble_records(records: &[u8], out: &mut [u8], t: &Tables) -> Op
     if records.iter().any(|r| r[31] & 16 != 0 || unknown(r)) {
         return None;
     }
-    assemble_complete(out, |i| records[i].map(u16::from), t)
+    assemble_complete(out, |i| records[i].map(u16::from), t, ring)
+}
+
+/// The last 256 blocks' states, block `i`'s in slot `i & 255`: a block refers
+/// to at most 255 blocks back.
+pub(crate) type Ring = [State; 256];
+
+/// The ring before block 0. Slot s > 0 holds dictionary entry 255 - s, which
+/// stands for block s - 256, until block s takes the slot.
+pub(crate) fn first_ring(t: &Tables) -> Ring {
+    std::array::from_fn(|s| {
+        if s == 0 {
+            State::default()
+        } else {
+            t.dictionary[255 - s].0
+        }
+    })
 }
 
 /// Whether every value of every dictionary entry is known: then no block can
@@ -866,14 +889,15 @@ fn assemble_complete(
     out: &mut [u8],
     record: impl Fn(usize) -> [u16; 32],
     t: &Tables,
+    ring: &mut Ring,
 ) -> Option<usize> {
     #[cfg(target_arch = "x86_64")]
     if bmi2::fast() {
         // SAFETY: the CPU has the features `bmi2::assemble_complete` is built for.
-        return unsafe { bmi2::assemble_complete(out, record, t) };
+        return unsafe { bmi2::assemble_complete(out, record, t, ring) };
     }
     let all = &*PACKINGS;
-    rebuild(out, record, t, |c, st, block| {
+    rebuild(out, record, t, ring, |c, st, block| {
         *block = all[kind(c)].pack(c.partition, st);
     })
 }
@@ -884,18 +908,9 @@ fn rebuild(
     out: &mut [u8],
     record: impl Fn(usize) -> [u16; 32],
     t: &Tables,
+    hist: &mut Ring,
     pack: impl Fn(Control, &State, &mut [u8; 16]),
 ) -> Option<usize> {
-    // References reach back at most 255 blocks: a 256-slot ring. While block
-    // i < 255 is rebuilt, its slots past i hold the dictionary entries that
-    // stand for the blocks before the chunk (entry k for block -1 - k).
-    let mut hist: [State; 256] = std::array::from_fn(|s| {
-        if s == 0 {
-            State::default()
-        } else {
-            t.dictionary[255 - s].0
-        }
-    });
     let zero = State::default();
     let mut dict_refs = 0usize;
     for (i, block) in out.as_chunks_mut::<16>().0.iter_mut().enumerate() {
@@ -1182,7 +1197,8 @@ mod tests {
             unknown.symbols[15 * target + 2 * (blocks - 1) + 1] = (free >> 5) as u16;
             let lane: [&[u16]; 16] = std::array::from_fn(|l| unknown.lane(l));
             let record = |i: usize| std::array::from_fn(|k| lane[k / 2][2 * i + k % 2]);
-            assert!(assemble_complete(&mut vec![0; blocks * 16], record, t).is_none());
+            let out = &mut vec![0; blocks * 16];
+            assert!(assemble_complete(out, record, t, &mut first_ring(t)).is_none());
             assert_eq!(
                 assemble(&unknown, t).blocks,
                 assemble_tracked(&unknown, t).blocks

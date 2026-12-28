@@ -335,7 +335,8 @@ pub unsafe fn decode(data: &[u8], alphabet_bits: &[u8], target: usize) -> Option
     symbols.try_reserve_exact(n.checked_mul(target)?).ok()?;
     symbols.resize(n * target, 0u16);
     let mut s = Lanes::new(alphabet_bits, target as u32);
-    let (consumed, cycles) = run::<LANES>(&mut s, data, &mut symbols, &mut [])?;
+    let span = &mut Span::whole(target);
+    let (consumed, cycles) = run::<LANES, false>(&mut s, data, &mut symbols, &mut [], span)?;
     let stats = (0..n)
         .map(|j| LaneStats {
             bytes: s.nbytes[j],
@@ -370,21 +371,117 @@ pub unsafe fn decode_records(
 ) -> Option<(usize, u64)> {
     let mut s = Lanes::new(alphabet_bits, target as u32);
     s.allow_slot0 = false;
+    let span = &mut Span::whole(target);
     if per == 1 {
-        run::<RECORDS1>(&mut s, data, &mut [], records)
+        run::<RECORDS1, false>(&mut s, data, &mut [], records, span)
     } else {
-        run::<RECORDS2>(&mut s, data, &mut [], records)
+        run::<RECORDS2, false>(&mut s, data, &mut [], records, span)
+    }
+}
+
+/// The rows `row..stop` of a chunk, one symbol a lane each, and the position
+/// in its bytes that goes with `row`.
+struct Span {
+    pos: usize,
+    row: usize,
+    stop: usize,
+}
+
+impl Span {
+    fn whole(target: usize) -> Span {
+        Span {
+            pos: 0,
+            row: 0,
+            stop: target,
+        }
+    }
+}
+
+/// A place in a chunk that a decode can begin at: the lanes right after the row
+/// before `row` was released, and the position in the chunk's bytes.
+#[derive(Clone)]
+pub(crate) struct Start {
+    lanes: Lanes,
+    pos: usize,
+    row: usize,
+}
+
+impl Start {
+    /// The start of a chunk of `target` symbols a lane.
+    pub(crate) fn first(alphabet_bits: &[u8], target: usize) -> Start {
+        let mut lanes = Lanes::new(alphabet_bits, target as u32);
+        lanes.allow_slot0 = false;
+        Start {
+            lanes,
+            pos: 0,
+            row: 0,
+        }
+    }
+
+    /// Decodes the rows up to `stop` into records of `per` symbols a lane and
+    /// moves on to it, or returns `None` where [`decode_records`] would.
+    pub(crate) fn advance(
+        &mut self,
+        data: &[u8],
+        per: usize,
+        stop: usize,
+        records: &mut [u8],
+    ) -> Option<()> {
+        assert!(available());
+        // The bytes may be shorter than the ones this place was saved from.
+        if self.pos > data.len() {
+            return None;
+        }
+        let span = &mut Span {
+            pos: self.pos,
+            row: self.row,
+            stop,
+        };
+        let s = &mut self.lanes;
+        // SAFETY: the CPU has the features, checked above.
+        unsafe {
+            if per == 1 {
+                run::<RECORDS1, true>(s, data, &mut [], records, span)?
+            } else {
+                run::<RECORDS2, true>(s, data, &mut [], records, span)?
+            }
+        };
+        (self.pos, self.row) = (span.pos, span.row);
+        Some(())
+    }
+
+    /// Whether a decode goes on from here exactly as from `other`.
+    pub(crate) fn same(&self, other: &Start) -> bool {
+        let masks = |s: &Lanes| {
+            [
+                s.hdr3, s.flush, s.go, s.done, s.ib_full, s.needs, s.full, s.in_proc, s.in_drain,
+                s.pending,
+            ]
+        };
+        let (a, b) = (&self.lanes, &other.lanes);
+        (self.pos, self.row) == (other.pos, other.row)
+            && a.x.0 == b.x.0
+            && a.in_rem.0 == b.in_rem.0
+            && a.ib.0 == b.ib.0
+            && a.out.0 == b.out.0
+            && (a.state, a.eab, a.q) == (b.state, b.eab, b.q)
+            && masks(a) == masks(b)
     }
 }
 
 /// The clocks of [`decode`], the released rows going to `symbols` (`LANES`)
 /// or to records of one or two symbols a lane.
+///
+/// With `PART`, the decode starts at `span.row` and ends at `span.stop`.
+/// Without it, `run` decodes the whole chunk, and the compiler leaves out the
+/// check for the last row, which would otherwise run on every clock.
 #[target_feature(enable = "avx2,bmi1,popcnt,lzcnt")]
-fn run<const OUT: u8>(
+fn run<const OUT: u8, const PART: bool>(
     s: &mut Lanes,
     data: &[u8],
     symbols: &mut [u16],
     records: &mut [u8],
+    span: &mut Span,
 ) -> Option<(usize, u64)> {
     let n = s.lanes;
     let target = s.target as usize;
@@ -394,7 +491,12 @@ fn run<const OUT: u8>(
     let stride = n * usize::from(OUT);
     assert!(match OUT {
         LANES => symbols.len() == n * target,
-        _ => records.len() >= target / usize::from(OUT) * stride + RECORD_SLACK,
+        _ =>
+            span.stop <= target
+                && span.row <= span.stop
+                && (span.row | (span.stop % target)).is_multiple_of(OUT.into())
+                && records.len()
+                    >= (span.stop - span.row) / usize::from(OUT) * stride + RECORD_SLACK,
     });
     let len = data.len();
     let max_cycles = 64u64
@@ -404,8 +506,13 @@ fn run<const OUT: u8>(
                 .saturating_add(len as u64),
         )
         .saturating_add(1000);
+    let (start, stop, first_pos) = if PART {
+        (span.row, span.stop, span.pos)
+    } else {
+        (0, target, 0)
+    };
     let (mut pos, mut slots, mut cycle, mut last_change, mut row) =
-        (0usize, 0u32, 0u64, 0u64, 0usize);
+        (first_pos, 0u32, 0u64, 0u64, start);
     let mut cur = _mm256_setzero_si256();
     let mut rows = [_mm256_setzero_si256(); 8];
     let mut first = _mm_setzero_si128();
@@ -502,11 +609,12 @@ fn run<const OUT: u8>(
                     // SAFETY: the stores end within `RECORD_SLACK` past the last record.
                     unsafe {
                         if OUT == RECORDS1 {
-                            _mm_storeu_si128(records.as_mut_ptr().add(row * stride).cast(), bytes);
+                            let at = records.as_mut_ptr().add((row - start) * stride);
+                            _mm_storeu_si128(at.cast(), bytes);
                         } else if row & 1 == 0 {
                             first = bytes;
                         } else {
-                            let at = records.as_mut_ptr().add(row / 2 * stride);
+                            let at = records.as_mut_ptr().add((row - start) / 2 * stride);
                             _mm_storeu_si128(at.cast(), _mm_unpacklo_epi8(first, bytes));
                             _mm_storeu_si128(at.add(16).cast(), _mm_unpackhi_epi8(first, bytes));
                         }
@@ -519,6 +627,12 @@ fn run<const OUT: u8>(
         cycle += 1;
         if h.pending == 0 {
             break;
+        }
+        // Slots are empty at `stop` only on the clock that released its row.
+        if PART && row == stop && slots == 0 && stop != target {
+            unsafe { h.store(s) };
+            (span.pos, span.row) = (pos, row);
+            return Some((pos, cycle));
         }
         if cycle == 1 || pos != pos_before || pushes != 0 || h.state_sum != state_before {
             last_change = cycle;

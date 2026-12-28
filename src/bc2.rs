@@ -159,11 +159,20 @@ const ALPHA: Half = Half {
     flip: 0x8888_8888_8888_8888,
 };
 
+pub(crate) fn first_ring(t: &Tables) -> bcn::Ring {
+    bcn::first_ring(&t.words)
+}
+
 /// [`assemble`] from one record per block (see `rans::decode_records`), each
 /// half-block held as one word, into `out`: the dictionary references.
-pub(crate) fn assemble_records(records: &[u8], out: &mut [u8], t: &Tables) -> usize {
+pub(crate) fn assemble_records(
+    records: &[u8],
+    out: &mut [u8],
+    t: &Tables,
+    ring: &mut bcn::Ring,
+) -> usize {
     let records = &records.as_chunks::<30>().0[..out.len() / 16];
-    bcn::rebuild(out, [ALPHA, COLOUR], &t.words, |i| {
+    bcn::rebuild(out, [ALPHA, COLOUR], ring, |i| {
         let r = &records[i];
         let refs = format::references(
             format::interleave(r[0].into(), r[1].into()),

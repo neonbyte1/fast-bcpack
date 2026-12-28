@@ -45,6 +45,8 @@ pub mod bcn;
 pub mod encode;
 pub mod format;
 pub mod rans;
+#[cfg(target_arch = "x86_64")]
+pub mod resume;
 mod table_file;
 pub mod tables;
 
@@ -250,7 +252,6 @@ fn decode_records(
     t: &Tables,
     records: &mut Vec<u8>,
 ) -> Option<(usize, usize, u64)> {
-    use format::Mode;
     let (consumed, cycles) = rans::decode_records(
         chunk,
         mode.alphabet_bits(),
@@ -258,18 +259,70 @@ fn decode_records(
         mode.symbols_per_block(),
         records,
     )?;
-    let records = records.as_slice();
-    let dictionary_refs = match mode {
-        Mode::Bc1 => bc1::assemble_records(records, out, &t.window, &t.quads, &t.history)?,
-        Mode::Bc2 => bc2::assemble_records(records, out, t.bc2.as_ref()?),
-        Mode::Bc7 => bc7::assemble_records(records, out, &t.bc7)?,
-        Mode::Bc6h => bc6h::assemble_records(records, out, &t.bc6h)?,
-        mode => {
-            let k = bcn_slot(mode);
-            bcn::assemble_records(records, out, &t.bcn[k], t.packed[k].as_ref()?)
-        }
-    };
+    let mut ring = Ring::first(mode, t)?;
+    let dictionary_refs = ring.assemble(mode, records, out, t, 0)?;
     Some((dictionary_refs, consumed, cycles))
+}
+
+/// What a block can read of the blocks before it, per format: the last 256
+/// blocks in the form their rebuild keeps them.
+#[derive(Clone, PartialEq)]
+#[allow(clippy::large_enum_variant)]
+enum Ring {
+    Bc1(bc1::Ring),
+    Bcn(bcn::Ring),
+    Bc6h(bc6h::Ring),
+    Bc7(bc7::Ring),
+}
+
+impl Ring {
+    /// The ring before block 0 of a chunk.
+    fn first(mode: format::Mode, t: &Tables) -> Option<Ring> {
+        use format::Mode;
+        Some(match mode {
+            Mode::Bc1 => Ring::Bc1(bc1::first_ring(&t.window, &t.history)),
+            Mode::Bc2 => Ring::Bcn(bc2::first_ring(t.bc2.as_ref()?)),
+            Mode::Bc6h => Ring::Bc6h(bc6h::first_ring(&t.bc6h)),
+            Mode::Bc7 => Ring::Bc7(bc7::first_ring(&t.bc7)),
+            mode => Ring::Bcn(t.packed[bcn_slot(mode)].as_ref()?.first_ring()),
+        })
+    }
+
+    /// Rebuilds blocks `base..` from their records into `out`, and returns the
+    /// dictionary references. The ring then holds the last blocks of `out`.
+    fn assemble(
+        &mut self,
+        mode: format::Mode,
+        records: &[u8],
+        out: &mut [u8],
+        t: &Tables,
+        base: usize,
+    ) -> Option<usize> {
+        match self {
+            Ring::Bc1(r) => bc1::assemble_records(records, out, &t.window, &t.quads, &t.history, r),
+            Ring::Bc6h(r) => bc6h::assemble_records(records, out, &t.bc6h, base, r),
+            Ring::Bc7(r) => bc7::assemble_records(records, out, &t.bc7, r),
+            Ring::Bcn(r) if mode == format::Mode::Bc2 => {
+                Some(bc2::assemble_records(records, out, t.bc2.as_ref()?, r))
+            }
+            Ring::Bcn(r) => {
+                let k = bcn_slot(mode);
+                let packed = t.packed[k].as_ref()?;
+                Some(bcn::assemble_records(records, out, &t.bcn[k], packed, r))
+            }
+        }
+    }
+
+    /// The size of the variant's own array.
+    #[cfg(target_arch = "x86_64")]
+    fn bytes(&self) -> usize {
+        match self {
+            Ring::Bc1(r) => size_of_val(r),
+            Ring::Bcn(r) => size_of_val(r),
+            Ring::Bc6h(r) => size_of_val(r),
+            Ring::Bc7(r) => size_of_val(r),
+        }
+    }
 }
 
 #[cfg(test)]

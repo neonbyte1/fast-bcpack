@@ -139,10 +139,11 @@ pub fn assemble(
     let lane: [&[u16]; 12] = std::array::from_fn(|l| lanes.lane(l));
     let record = |i: usize| std::array::from_fn(|l| lane[l][i] as u8);
     let mut out = vec![0u8; lanes.target * 8];
+    let mut ring = first_ring(window, history);
     let (unfitted_blocks, prestart_refs) = if complete(window, quads, history) {
-        assemble_tracked::<false>(&mut out, record, window, quads, history)
+        assemble_tracked::<false>(&mut out, record, window, quads, history, &mut ring)
     } else {
-        assemble_tracked::<true>(&mut out, record, window, quads, history)
+        assemble_tracked::<true>(&mut out, record, window, quads, history, &mut ring)
     };
     Bc1Output {
         blocks: out,
@@ -151,21 +152,37 @@ pub fn assemble(
     }
 }
 
+/// The endpoint words and index lines of the last 256 blocks, block `i`'s in
+/// slot `i & 255`: all that a block can read of the blocks before it.
+pub(crate) type Ring = ([u32; 256], [u32; 256]);
+
+/// The ring before block 0: the slots hold what stands for the blocks before
+/// the chunk, the window's endpoints and the history's index lines.
+pub(crate) fn first_ring(window: &Window, history: &IndexHistory) -> Ring {
+    (
+        std::array::from_fn(|s| pack_endpoints(&window.slots[s])),
+        history.lines,
+    )
+}
+
 /// [`assemble_with_history`] from one 12-byte record per block, lane `l`'s
 /// symbol at `l`, into `out`: the references before block 0, or `None`, with
-/// `out` untouched, unless every table entry is known.
+/// `out` untouched, unless every table entry is known. On entry `ring` holds
+/// the 256 blocks before the first record, and on return the last 256 blocks
+/// written, for the call that continues from here.
 pub(crate) fn assemble_records(
     records: &[u8],
     out: &mut [u8],
     window: &Window,
     quads: &QuadTable,
     history: &IndexHistory,
+    ring: &mut Ring,
 ) -> Option<usize> {
     if !complete(window, quads, history) {
         return None;
     }
     let records = &records.as_chunks::<12>().0[..out.len() / 8];
-    Some(assemble_tracked::<false>(out, |i| records[i], window, quads, history).1)
+    Some(assemble_tracked::<false>(out, |i| records[i], window, quads, history, ring).1)
 }
 
 /// Whether every table entry is known, so that no block can be unfitted.
@@ -198,12 +215,8 @@ fn assemble_tracked<const TRACK: bool>(
     window: &Window,
     quads: &QuadTable,
     history: &IndexHistory,
+    (endpoints, lines): &mut Ring,
 ) -> (usize, usize) {
-    // References reach back at most 255 blocks: a 256-slot ring. While block
-    // i < 256 is decoded, the slots past it hold what stands for the blocks
-    // before the chunk: the window's endpoints and the history's index lines.
-    let mut endpoints: [u32; 256] = std::array::from_fn(|s| pack_endpoints(&window.slots[s]));
-    let mut lines = history.lines;
     let mut endpoint_tainted: [bool; 256] = std::array::from_fn(|s| !window.fitted[s]);
     let mut index_tainted: [bool; 256] = std::array::from_fn(|s| !history.known[s]);
     let mut unfitted = 0usize;

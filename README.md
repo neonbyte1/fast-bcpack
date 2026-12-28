@@ -37,6 +37,29 @@ let tables = tables.with_bc2(&BC2_RANK, &BC2_DICTIONARY)?; // [[u8; 4]; 256], [(
 
 A port with a BCPack decoder of its own can swap it for this crate without touching its callers: see [examples/MIGRATING.md](examples/MIGRATING.md).
 
+### One chunk on many threads
+
+A chunk is one stream, so `decode` has to start at its first byte and uses one thread. If you decode the same chunk more than once, `resume` can save places to start from during the first decode, and later decodes then use as many threads as you give them. It needs x86-64 with AVX2.
+
+```rust
+use fast_bcpack::format::Mode;
+use fast_bcpack::resume::{Batch, Index, Scratch};
+
+// Decodes the chunk on this thread and saves a place every 4,096 blocks.
+let index = Index::build(Mode::Bc7, &chunk, &mut blocks, &tables, 4096)?;
+
+// Later: every thread that calls `run` takes pieces until none are left.
+let batch = Batch::new([(&index, &chunk[..], &mut blocks[..])], &tables)?;
+std::thread::scope(|s| {
+    for _ in 0..threads {
+        s.spawn(|| batch.run(&mut Scratch::default()));
+    }
+});
+batch.finish()?;
+```
+
+An index stays in memory and belongs to the bytes it was built from: `finish` returns an error for other bytes, unless they decode to what `decode` gives for them. Keep the threads and their `Scratch` between batches, because starting threads can take longer than decoding a small chunk. With a single thread, `decode` is the better choice: `Batch` is about as fast, and up to 13% slower for BC1 and BC4.
+
 ## Speed
 
 475 texture requests from a retail title (every 32nd of 15,188 recorded), decoded on a Ryzen 5 3500X with Rust 1.100, every output byte matching larp's decoder:
@@ -65,6 +88,19 @@ That sample has no BC2. On synthetic chunks BC2 decodes as fast as BC3: `cargo r
 
 On an Apple M1 Pro the NEON decoder makes whole chunks of that benchmark decode 1.9 to 3.5 times as fast as the scalar one (`--features force-scalar`): BC1 and BC4 up to 2.7 times, BC2 3.5, BC3 and BC5 3.0, BC6H 2.5 and BC7 2.2.
 
+An index lets many threads share one chunk (see [above](#one-chunk-on-many-threads)). On a Ryzen 9 7950X (16 cores, 32 threads, Windows 11, Rust 1.98) and synthetic chunks of 524,288 blocks with a place every 4,096, in GB/s of output:
+
+| | BC1 | BC2 | BC3 | BC4 | BC5 | BC6H | BC7 |
+|---|---|---|---|---|---|---|---|
+| one chunk, `decode` on 1 thread | 0.42 | 0.35 | 0.35 | 0.42 | 0.38 | 0.20 | 0.19 |
+| one chunk, `Index::build` on 1 thread | 0.36 | 0.37 | 0.36 | 0.36 | 0.39 | 0.21 | 0.19 |
+| one chunk, `Batch` on 32 threads | 6.59 | 6.56 | 6.35 | 7.03 | 7.39 | 4.14 | 3.73 |
+| 32 chunks, `decode` on 32 threads | 5.55 | 3.89 | 4.35 | 5.52 | 4.39 | 2.88 | 2.71 |
+| 32 chunks, `Batch` on 32 threads | 6.93 | 6.82 | 6.71 | 6.97 | 7.25 | 4.12 | 3.75 |
+| memory for the index, % of the output | 11.5 | 8.9 | 8.9 | 17.8 | 8.9 | 15.1 | 24.9 |
+
+`cargo run --release --example resume_bench` measures these numbers.
+
 ## Status
 
 **BC1-BC5, BC6H and BC7 decode with the format's constant tables, which the caller supplies.** The crate ships none of them. Darner's 1,076 synthetic cases with GDK `BCPackDecompress` output, across all seven formats, decode byte for byte (checked locally; the cases are GPL, so they stay out of this repository).
@@ -92,6 +128,7 @@ High-level `decode` / `decode_chunk` refuse unknown dependencies. Low-level `ass
 - `src/encode.rs`: synthetic stream encoder and table file for tests (reverse rANS per fragment, interleaved by replaying the feeder)
 - `src/tables.rs`: generated from `mdu_minirans.v` by `tools/gen_tables.py`
 - `src/table_file.rs`: `Tables::parse`, the format's constant tables from the file ports ship
+- `src/resume.rs`: one chunk on many threads, from places saved during its first decode
 
 ## Tests
 

@@ -454,7 +454,13 @@ pub fn assemble(lanes: &LaneOutput, t: &Tables) -> Rebuilt {
 /// [`assemble`] from one record per block (see `rans::decode_records`), each
 /// half-block held as one word, into `out`: the dictionary references. The
 /// caller has every table value known (`p`), so that no block can be unfitted.
-pub(crate) fn assemble_records(records: &[u8], out: &mut [u8], t: &Tables, p: &Packed) -> usize {
+pub(crate) fn assemble_records(
+    records: &[u8],
+    out: &mut [u8],
+    t: &Tables,
+    p: &Packed,
+    ring: &mut Ring,
+) -> usize {
     let refs = |r: &[u8; 24]| {
         format::references(
             format::interleave(r[0].into(), r[1].into()),
@@ -466,7 +472,7 @@ pub(crate) fn assemble_records(records: &[u8], out: &mut [u8], t: &Tables, p: &P
     match t.layout.mode {
         Mode::Bc4 => {
             let records = &records.as_chunks::<12>().0[..blocks];
-            rebuild(out, [ALPHA], &p.dictionary, |i| {
+            rebuild(out, [ALPHA], ring, |i| {
                 let r = &records[i];
                 let alpha = endpoints(r[2], r[3]) | p.pairs(r, 4);
                 (format::references(r[0], r[1]), [alpha])
@@ -474,7 +480,7 @@ pub(crate) fn assemble_records(records: &[u8], out: &mut [u8], t: &Tables, p: &P
         }
         Mode::Bc5 => {
             let records = &records.as_chunks::<24>().0[..blocks];
-            rebuild(out, [ALPHA; 2], &p.dictionary, |i| {
+            rebuild(out, [ALPHA; 2], ring, |i| {
                 let r = &records[i];
                 let red = endpoints(r[4], r[5]) | p.pairs(r, 8);
                 let green = endpoints(r[6], r[7]) | p.pairs(r, 16);
@@ -483,7 +489,7 @@ pub(crate) fn assemble_records(records: &[u8], out: &mut [u8], t: &Tables, p: &P
         }
         _ => {
             let records = &records.as_chunks::<24>().0[..blocks];
-            rebuild(out, [ALPHA, COLOUR], &p.dictionary, |i| {
+            rebuild(out, [ALPHA, COLOUR], ring, |i| {
                 let r = &records[i];
                 let alpha = endpoints(r[4], r[5]) | p.pairs(r, 6);
                 let c = |o: usize| {
@@ -613,30 +619,41 @@ fn pack_words(layout: &Layout, st: &State) -> [u64; 2] {
     }
 }
 
+/// The half-blocks of the last 256 blocks, block `i`'s in slot `i & 255`: all
+/// that a block can read of the blocks before it.
+pub(crate) type Ring = [[u64; 2]; 256];
+
+/// The ring before block 0. As in BC7: slot s > 0 holds dictionary entry
+/// 255 - s, which stands for block s - 256, until block s takes the slot.
+pub(crate) fn first_ring(dictionary: &[[u64; 2]]) -> Ring {
+    std::array::from_fn(|s| if s == 0 { [0; 2] } else { dictionary[255 - s] })
+}
+
+impl Packed {
+    pub(crate) fn first_ring(&self) -> Ring {
+        first_ring(&self.dictionary)
+    }
+}
+
 /// Rebuilds the blocks of `out`, `8 * H` bytes each, returning the dictionary
 /// references.
 pub(crate) fn rebuild<const H: usize>(
     out: &mut [u8],
     halves: [Half; H],
-    dictionary: &[[u64; 2]],
+    ring: &mut Ring,
     block: impl Fn(usize) -> ((usize, usize), [u64; H]),
 ) -> usize {
-    // As in BC7: slot s > 0 holds dictionary entry 255 - s, which stands for
-    // block s - 256, until block s takes the slot.
-    let mut ring: [[u64; H]; 256] = std::array::from_fn(|s| {
-        std::array::from_fn(|h| if s == 0 { 0 } else { dictionary[255 - s][h] })
-    });
     let mut dict_refs = 0usize;
     for (i, o) in out.chunks_exact_mut(8 * H).enumerate() {
         let ((er, xr), res) = block(i);
         dict_refs += usize::from(er > i) + usize::from(xr > i);
         let e = if er == 0 {
-            [0; H]
+            [0; 2]
         } else {
             ring[i.wrapping_sub(er) & 255]
         };
         let x = if xr == 0 {
-            [0; H]
+            [0; 2]
         } else {
             ring[i.wrapping_sub(xr) & 255]
         };
@@ -647,7 +664,7 @@ pub(crate) fn rebuild<const H: usize>(
         for (h, half) in halves.iter().enumerate() {
             o[8 * h..8 * h + 8].copy_from_slice(&half.block(st[h]).to_le_bytes());
         }
-        ring[i & 255] = st;
+        ring[i & 255][..H].copy_from_slice(&st);
     }
     dict_refs
 }

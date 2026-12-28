@@ -124,6 +124,8 @@ pub fn assemble(lanes: &LaneOutput, tables: &Tables) -> Result<Rebuilt, DecodeEr
         &mut out,
         |i| std::array::from_fn(|k| lanes.lane(k / 2)[2 * i + k % 2] as u8),
         tables,
+        0,
+        &mut first_ring(tables),
     )?;
     Ok(Rebuilt {
         blocks: out,
@@ -133,19 +135,27 @@ pub fn assemble(lanes: &LaneOutput, tables: &Tables) -> Result<Rebuilt, DecodeEr
 
 /// [`assemble`] from one 32-byte record per block, lane `l`'s two symbols at
 /// `2l` and `2l + 1`, into `out`: the dictionary references, or `None`, with
-/// `out` untouched, where [`assemble`] fails.
-pub(crate) fn assemble_records(records: &[u8], out: &mut [u8], tables: &Tables) -> Option<usize> {
+/// `out` untouched, where [`assemble`] fails. The first record is block
+/// `base` of the chunk. On entry `ring` holds the 256 blocks before it, and on
+/// return the last 256 blocks written, for the call that continues from here.
+pub(crate) fn assemble_records(
+    records: &[u8],
+    out: &mut [u8],
+    tables: &Tables,
+    base: usize,
+    ring: &mut Ring,
+) -> Option<usize> {
     let records = &records.as_chunks::<32>().0[..out.len() / 16];
     let known = known(tables);
     // References reach back at most 255 blocks, so only the first 255 can reach a preset.
-    let (head, tail) = records.split_at(records.len().min(255));
+    let (head, tail) = records.split_at(records.len().min(255usize.saturating_sub(base)));
     for (i, r) in head.iter().enumerate() {
-        check(i, r, &known).ok()?;
+        check(base + i, r, &known).ok()?;
     }
     if !tail.iter().all(defined) {
         return None;
     }
-    rebuild(out, |i| records[i], tables).ok()
+    rebuild(out, |i| records[i], tables, base, ring).ok()
 }
 
 fn defined(r: &[u8; 32]) -> bool {
@@ -194,22 +204,14 @@ fn rebuild(
     out: &mut [u8],
     record: impl Fn(usize) -> [u8; 32],
     tables: &Tables,
+    base: usize,
+    ring: &mut Ring,
 ) -> Result<usize, DecodeError> {
-    // Slot s > 0 holds preset 256 - s, which stands for block s - 256, until
-    // block s takes the slot.
-    let mut ring = [Predictors::default(); 256];
-    for (s, slot) in ring.iter_mut().enumerate().skip(1) {
-        if let Some(e) = tables.endpoints[256 - s] {
-            slot.endpoints = e.as_flattened().try_into().unwrap();
-        }
-        if let Some(x) = tables.indices[256 - s] {
-            slot.indices = (0..16).fold(0, |acc, p| acc | (x[p] as u64 & 15) << (4 * p));
-        }
-    }
     let known = known(tables);
     let mut dictionary_refs = 0;
-    for (i, o) in out.as_chunks_mut::<16>().0.iter_mut().enumerate() {
-        let r = record(i);
+    for (k, o) in out.as_chunks_mut::<16>().0.iter_mut().enumerate() {
+        let r = record(k);
+        let i = base + k;
         let (mode, part, ep, ix) = check(i, &r, &known)?;
         dictionary_refs += usize::from(ep > i) + usize::from(ix > i);
         let fetch = |r: usize| {
@@ -230,10 +232,29 @@ fn rebuild(
 
 /// A block's predictors as [`rebuild`] keeps them: the endpoints channel by
 /// channel, and the indices as one 4-bit two's complement nibble a pixel.
-#[derive(Clone, Copy, Default)]
-struct Predictors {
+#[derive(Clone, Copy, Default, PartialEq)]
+pub(crate) struct Predictors {
     endpoints: [u16; 12],
     indices: u64,
+}
+
+/// The last 256 blocks' predictors, block `i`'s in slot `i & 255`: all that a
+/// block can read of the blocks before it.
+pub(crate) type Ring = [Predictors; 256];
+
+/// The ring before block 0. Slot s > 0 holds preset 256 - s, which stands for
+/// block s - 256, until block s takes the slot.
+pub(crate) fn first_ring(tables: &Tables) -> Ring {
+    let mut ring = [Predictors::default(); 256];
+    for (s, slot) in ring.iter_mut().enumerate().skip(1) {
+        if let Some(e) = tables.endpoints[256 - s] {
+            slot.endpoints = e.as_flattened().try_into().unwrap();
+        }
+        if let Some(x) = tables.indices[256 - s] {
+            slot.indices = (0..16).fold(0, |acc, p| acc | (x[p] as u64 & 15) << (4 * p));
+        }
+    }
+    ring
 }
 
 type Step = fn(&[u16; 12], &[u8; 32], u8) -> ([u16; 12], u128);

@@ -103,6 +103,7 @@ pub(super) struct V32(pub(super) [u32; 16]);
 #[derive(Clone, Copy)]
 pub(super) struct V16(pub(super) [u16; 16]);
 
+#[derive(Clone)]
 pub(super) struct Lanes {
     pub(super) x: V32,
     pub(super) ib: V32,
