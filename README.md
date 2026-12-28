@@ -49,7 +49,7 @@ use fast_bcpack::resume::{Batch, Index, Scratch};
 let index = Index::build(Mode::Bc7, &chunk, &mut blocks, &tables, 4096)?;
 
 // Later: every thread that calls `run` takes pieces until none are left.
-let batch = Batch::new([(&index, &chunk[..], &mut blocks[..])], &tables)?;
+let batch = Batch::new([(&index, &chunk[..], &mut blocks[..])])?;
 std::thread::scope(|s| {
     for _ in 0..threads {
         s.spawn(|| batch.run(&mut Scratch::default()));
@@ -58,7 +58,7 @@ std::thread::scope(|s| {
 batch.finish()?;
 ```
 
-An index stays in memory and belongs to the bytes it was built from: `finish` returns an error for other bytes, unless they decode to what `decode` gives for them. Keep the threads and their `Scratch` between batches, because starting threads can take longer than decoding a small chunk. With a single thread, `decode` is the better choice: `Batch` is about as fast, and up to 13% slower for BC1 and BC4.
+An index stays in memory, borrows the tables it was built with, and belongs to the bytes it was built from: `finish` returns an error for other bytes, unless they decode to what `decode` gives for them. Keep the threads and their `Scratch` between batches, because starting threads can take longer than decoding a small chunk. With a single thread, `decode` is the better choice: `Batch` is about as fast, and up to 13% slower for BC1 and BC4.
 
 ## Speed
 

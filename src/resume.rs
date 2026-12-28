@@ -22,24 +22,27 @@ use crate::rans::RECORD_SLACK;
 use crate::{Error, Ring, Tables};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 
-/// The places in one chunk that a decode can begin at.
-pub struct Index {
+/// The places in one chunk that a decode can begin at, and the tables that go
+/// with them: the saved blocks depend on both.
+pub struct Index<'t> {
     mode: Mode,
+    tables: &'t Tables,
     blocks: usize,
     every: usize,
     points: Vec<(Start, Ring)>,
 }
 
-impl Index {
+impl<'t> Index<'t> {
     /// Decodes `src` into `dst`, whose length gives the block count, and saves
-    /// a place to begin at every `every` blocks, a multiple of 256.
+    /// a place to begin at every `every` blocks, a multiple of 256. After an
+    /// error, `dst` holds unspecified blocks.
     pub fn build(
         mode: Mode,
         src: &[u8],
         dst: &mut [u8],
-        tables: &Tables,
+        tables: &'t Tables,
         every: usize,
-    ) -> Result<Index, Error> {
+    ) -> Result<Index<'t>, Error> {
         let (size, per) = (mode.block_bytes(), mode.symbols_per_block());
         let (blocks, lanes) = (dst.len() / size, mode.alphabet_bits());
         if every == 0 || !every.is_multiple_of(256) {
@@ -67,6 +70,7 @@ impl Index {
         }
         Ok(Index {
             mode,
+            tables,
             blocks,
             every,
             points,
@@ -89,14 +93,13 @@ impl Index {
 pub struct Scratch(Vec<u8>);
 
 struct Chunk<'a> {
-    index: &'a Index,
+    index: &'a Index<'a>,
     src: &'a [u8],
     dst: *mut u8,
 }
 
 /// Chunks that any number of threads decode together.
 pub struct Batch<'a> {
-    tables: &'a Tables,
     chunks: Vec<Chunk<'a>>,
     /// Chunk and piece numbers; `next` is the first one no thread has taken.
     jobs: Vec<(usize, usize)>,
@@ -113,8 +116,7 @@ unsafe impl Send for Batch<'_> {}
 impl<'a> Batch<'a> {
     /// Takes each chunk as its index, its bytes and its destination.
     pub fn new(
-        chunks: impl IntoIterator<Item = (&'a Index, &'a [u8], &'a mut [u8])>,
-        tables: &'a Tables,
+        chunks: impl IntoIterator<Item = (&'a Index<'a>, &'a [u8], &'a mut [u8])>,
     ) -> Result<Batch<'a>, Error> {
         let mut list = Vec::new();
         for (index, src, dst) in chunks {
@@ -125,7 +127,6 @@ impl<'a> Batch<'a> {
             list.push(Chunk { index, src, dst });
         }
         Ok(Batch {
-            tables,
             jobs: (0..list.len())
                 .flat_map(|c| (0..list[c].index.pieces()).map(move |k| (c, k)))
                 .collect(),
@@ -165,7 +166,7 @@ impl<'a> Batch<'a> {
         // which no other thread writes.
         let out =
             unsafe { std::slice::from_raw_parts_mut(chunk.dst.add(base * size), blocks * size) };
-        ring.assemble(mode, records, out, self.tables, base)?;
+        ring.assemble(mode, records, out, index.tables, base)?;
         // Other bytes than the index was built from can give other lanes and
         // blocks, but the next piece begins with the saved ones.
         match index.points.get(k + 1) {
@@ -225,7 +226,7 @@ mod tests {
                     for threads in [1, 3] {
                         let (mut a, mut b) = (vec![0; want.len()], vec![0; want.len()]);
                         let chunks = [(&index, &src[..], &mut a[..]), (&index, &src, &mut b)];
-                        on_threads(Batch::new(chunks, &tables).unwrap(), threads).unwrap();
+                        on_threads(Batch::new(chunks).unwrap(), threads).unwrap();
                         assert!(a == want && b == want, "{mode:?}, {blocks} by {every}");
                     }
                 }
@@ -253,13 +254,13 @@ mod tests {
                 let whole = crate::decode_chunk(mode, input, blocks, &tables);
                 assert_eq!(built.is_ok(), whole.is_ok(), "{mode:?}");
                 let chunks = [(&index, &input[..], &mut out[..])];
-                assert!(on_threads(Batch::new(chunks, &tables).unwrap(), 2).is_err());
+                assert!(on_threads(Batch::new(chunks).unwrap(), 2).is_err());
             }
             for _ in 0..60 {
                 let mut damaged = src.clone();
                 damaged[rng.below(src.len() as u64) as usize] ^= 1 << rng.below(8);
                 let chunks = [(&index, &damaged[..], &mut out[..])];
-                if on_threads(Batch::new(chunks, &tables).unwrap(), 2).is_ok() {
+                if on_threads(Batch::new(chunks).unwrap(), 2).is_ok() {
                     let want = crate::decode_chunk(mode, &damaged, blocks, &tables);
                     assert!(out == want.unwrap().blocks, "{mode:?}");
                 }

@@ -23,14 +23,7 @@ fn best(secs: f64, mut f: impl FnMut() -> f64) -> f64 {
 
 /// The best time in which `threads` threads, which are already running and
 /// wait for work in a loop, decode the chunk into each of `outs`.
-fn timed(
-    threads: usize,
-    index: &Index,
-    src: &[u8],
-    outs: &mut [Vec<u8>],
-    tables: &Tables,
-    secs: f64,
-) -> f64 {
+fn timed(threads: usize, index: &Index, src: &[u8], outs: &mut [Vec<u8>], secs: f64) -> f64 {
     let round = AtomicUsize::new(0);
     let left = AtomicUsize::new(0);
     let work: Mutex<Option<std::sync::Arc<Batch>>> = Mutex::new(None);
@@ -65,7 +58,7 @@ fn timed(
             // SAFETY: as said above, the last turn's borrows are gone.
             let outs = unsafe { &mut *outs };
             let chunks = outs.iter_mut().map(|o| (index, src, &mut o[..]));
-            let batch = std::sync::Arc::new(Batch::new(chunks, tables).unwrap());
+            let batch = std::sync::Arc::new(Batch::new(chunks).unwrap());
             *work.lock().unwrap() = Some(batch.clone());
             left.store(threads - 1, Relaxed);
             turn += 1;
@@ -159,7 +152,7 @@ pub fn main() {
         ] {
             let mut outs: Vec<Vec<u8>> = (0..copies).map(|_| vec![1u8; bytes]).collect();
             let time = if pieces {
-                timed(threads, &index, &src, &mut outs, &tables, 1.5)
+                timed(threads, &index, &src, &mut outs, 1.5)
             } else {
                 best(1.5, || each_whole(threads, bc, &src, &mut outs, &tables))
             };
