@@ -136,9 +136,19 @@ pub fn assemble(
     quads: &QuadTable,
     history: &IndexHistory,
 ) -> Bc1Output {
+    assemble_into(vec![0; lanes.target * 8], lanes, window, quads, history)
+}
+
+/// [`assemble`] into zeroed `out`, 8 bytes a block.
+pub(crate) fn assemble_into(
+    mut out: Vec<u8>,
+    lanes: &LaneOutput,
+    window: &Window,
+    quads: &QuadTable,
+    history: &IndexHistory,
+) -> Bc1Output {
     let lane: [&[u16]; 12] = std::array::from_fn(|l| lanes.lane(l));
     let record = |i: usize| std::array::from_fn(|l| lane[l][i] as u8);
-    let mut out = vec![0u8; lanes.target * 8];
     let (unfitted_blocks, prestart_refs) = if complete(window, quads, history) {
         assemble_tracked::<false>(&mut out, record, window, quads, history)
     } else {
